@@ -106,6 +106,7 @@ class CuktechBle : public Component {
   void set_c2_pd(bool enable);
   void set_c2_pps(bool enable);
   void set_c2_ufcs(bool enable);
+  void set_c2_scp(bool enable);
   void set_c3_scp(bool enable);
   void set_c3_ufcs(bool enable);
   void set_a_scp(bool enable);

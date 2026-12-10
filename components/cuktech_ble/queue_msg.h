@@ -19,6 +19,7 @@ typedef struct {
     uint8_t siid;
     uint8_t piid;
     uint32_t value;
+    uint8_t value_type;
     uint32_t poll_seq;
 } BleCommand;
 

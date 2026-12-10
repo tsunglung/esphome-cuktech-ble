@@ -916,7 +916,7 @@ bool do_miot_get(uint8_t siid, uint8_t piid, uint32_t* value) {
     return true;
 }
 
-bool do_miot_set(uint8_t siid, uint8_t piid, uint32_t value) {
+bool do_miot_set(uint8_t siid, uint8_t piid, uint32_t value, uint8_t value_type) {
     uint8_t buf[16] = {0};
 
     do_drain_cmd_recv_pushes();
@@ -925,7 +925,7 @@ bool do_miot_set(uint8_t siid, uint8_t piid, uint32_t value) {
     else { byte_len = 4; tl_lo = 0x04; tl_hi = 0x50; }
     int total_len = 11 + byte_len;
     buf[0] = total_len; buf[1] = 0x20; buf[2] = g_seq; buf[3] = 0;
-    buf[4] = 0x00; buf[5] = 0x01; buf[6] = siid;
+    buf[4] = 0x00; buf[5] = value_type; buf[6] = siid;
     buf[7] = piid; buf[8] = 0; buf[9] = tl_lo; buf[10] = tl_hi;
     buf[11] = value & 0xFF;
     if (byte_len >= 4) { buf[12] = (value >> 8) & 0xFF; buf[13] = (value >> 16) & 0xFF; buf[14] = (value >> 24) & 0xFF; }
@@ -1226,7 +1226,27 @@ void ble_cmd_queue_loop(void) {
                 uint32_t val = 0;
                 bool ok = do_miot_get(cmd.siid, cmd.piid, &val);
                 if (ok) {
-                    if (cmd.piid < 32) { g_settings[cmd.piid] = val; g_settings_valid[cmd.piid] = true; }
+                    if (g_model == CUKTECH_C2C615U) {
+                      if (cmd.siid == 3) {
+                          if (cmd.piid == 6)
+                            g_settings[15] |= 0x01;
+                          else if (cmd.piid == 7)
+                            g_settings[21] |= (0x1 << 2);
+                          g_settings_valid[21] = true;
+                      } else if (cmd.siid == 4) {
+                          if (cmd.piid == 6)
+                            g_settings[15] |= 0x02;
+                          else if (cmd.piid == 7)
+                            g_settings[21] |= (0x1 << 10);
+                          else if (cmd.piid == 8)
+                            g_settings[21] |= (0x1 << 17);
+                          g_settings_valid[21] = true;
+                      } else if (cmd.piid < 32) {
+                        g_settings[cmd.piid] = val; g_settings_valid[cmd.piid] = true;
+                      }
+                    } else {
+                      if (cmd.piid < 32) { g_settings[cmd.piid] = val; g_settings_valid[cmd.piid] = true; }
+                    }
                     if (cmd.piid == 16) { g_port_ctrl_val = val; g_port_ctrl_valid = true; }
                     if (cmd.piid == 21) { g_protocol_extend_val = val; do_store_setting(21, val); }
                     g_settings_dirty = true;
@@ -1246,16 +1266,16 @@ void ble_cmd_queue_loop(void) {
             }
             case CMD_SET: {
                 ESP_LOGV(TAG, "SET siid=%d piid=%d val=%lu", cmd.siid, cmd.piid, (unsigned long)cmd.value);
-                bool ok = do_miot_set(cmd.siid, cmd.piid, cmd.value);
+                bool ok = do_miot_set(cmd.siid, cmd.piid, cmd.value, cmd.value_type);
                 if (ok) {
                     if (cmd.piid == 16) { g_port_ctrl_val = cmd.value; g_port_ctrl_valid = true; }
                     else if (cmd.piid < 32) { g_settings[cmd.piid] = cmd.value; g_settings_valid[cmd.piid] = true; }
                     if (cmd.piid == 21) { g_protocol_extend_val = cmd.value; do_store_setting(21, cmd.value); }
                     g_settings_dirty = true;
-                    ESP_LOGV(TAG, "SET piid=%d val=%lu OK", cmd.piid, (unsigned long)cmd.value);
+                    ESP_LOGV(TAG, "SET siid=%d piid=%d val=%lu OK", cmd.piid, (unsigned long)cmd.value);
                 } else {
-                    sprintf(g_ble_status, "set piid=%d failed", cmd.piid);
-                    ESP_LOGW(TAG, "SET piid=%d val=%lu FAILED", cmd.piid, (unsigned long)cmd.value);
+                    sprintf(g_ble_status, "set siid=%d piid=%d failed", cmd.siid, cmd.piid);
+                    ESP_LOGW(TAG, "SET siid=%d piid=%d val=%lu FAILED", cmd.siid, cmd.piid, (unsigned long)cmd.value);
                     g_ble_fail_count++;
                     if (g_ble_fail_count > 1000) {
                         do_set_state(BLE_RECONNECT);
@@ -1274,7 +1294,7 @@ void ble_cmd_queue_loop(void) {
                 else current &= ~(1 << cmd.piid);
                 g_port_ctrl_val = current;
                 g_port_ctrl_valid = true;
-                if (do_miot_set(SIID_CHARGER, 16, current)) {
+                if (do_miot_set(SIID_CHARGER, 16, current, 0x01)) {
                     ESP_LOGV(TAG, "CMD_PORT: SET16=0x%02lX sent", (unsigned long)current);
                 } else {
                     ESP_LOGW(TAG, "CMD_PORT: SET16=0x%02lX FAILED", (unsigned long)current);
@@ -1290,7 +1310,7 @@ void ble_cmd_queue_loop(void) {
             }
             case CMD_ACTION: {
                 ESP_LOGV(TAG, "ACTION aiid=%d val=%lu", cmd.piid, (unsigned long)cmd.value);
-                bool ok = do_miot_set(SIID_CHARGER, cmd.piid, cmd.value);
+                bool ok = do_miot_set(SIID_CHARGER, cmd.piid, cmd.value, cmd.value_type);
                 break;
             }
             case CMD_RECONNECT:
@@ -1332,15 +1352,15 @@ static bool handle_port_control(const char *port, const char *action) {
   return true;
 }
 
-static bool handle_setting_set(int piid, int value) {
+static bool handle_setting_set(int siid, int piid, int value, uint8_t value_type) {
   if (g_state != BLE_READY) return false;
   if (piid <= 0 || piid >= 32) return false;
-  BleCommand cmd = {CMD_SET, SIID_CHARGER, (uint8_t)piid, (uint32_t)value, 0};
+  BleCommand cmd = {CMD_SET, (uint8_t)siid, (uint8_t)piid, (uint32_t)value, (uint8_t)value_type, 0};
   if (xQueueSend(urgent_queue, &cmd, pdMS_TO_TICKS(2000)) != pdTRUE) {
       ESP_LOGW(TAG, "SET piid=%d dropped (queue full)", piid);
       return false;
   }
-  ESP_LOGV(TAG, "SET piid=%d value=%d", piid, value);
+  ESP_LOGV(TAG, "SET siid=%d piid=%d value=%d", siid, piid, value);
   return true;
 }
 
@@ -1441,9 +1461,24 @@ void CuktechBle::loop() {
   if ((g_state == BLE_READY) && (now - this->last_cd_fetch_fast_ >= 10000)) {
       this->last_cd_fetch_fast_ = now;
       if (g_model == CUKTECH_C2C615U) {
-        static const uint8_t SLOW_PIIDS[] = {1, 2, 3};
-        for (int i = 0; i < sizeof(SLOW_PIIDS); i++) {
-            BleCommand c = {CMD_GET, SIID_CHARGER, SLOW_PIIDS[i], 0, 0};
+        static uint8_t FAST_PIIDS[4];
+        FAST_PIIDS[0] = 1;
+        FAST_PIIDS[1] = 2;
+        FAST_PIIDS[2] = 3;
+        FAST_PIIDS[3] = 10;
+        for (int i = 0; i < sizeof(FAST_PIIDS); i++) {
+            BleCommand c = {CMD_GET, SIID_CHARGER, FAST_PIIDS[i], 0, 0};
+            xQueueSend(cmd_queue, &c, 0);
+        }
+        FAST_PIIDS[0] = 6;
+        FAST_PIIDS[1] = 7;
+        for (int i = 0; i < 2; i++) {
+            BleCommand c = {CMD_GET, SIID_CHARGER_C1, FAST_PIIDS[i], 0, 0};
+            xQueueSend(cmd_queue, &c, 0);
+        }
+        FAST_PIIDS[2] = 8;
+        for (int i = 0; i < 3; i++) {
+            BleCommand c = {CMD_GET, SIID_CHARGER_C2, FAST_PIIDS[i], 0, 0};
             xQueueSend(cmd_queue, &c, 0);
         }
       } else {
@@ -1496,6 +1531,15 @@ void CuktechBle::publish_settings_(bool force) {
       if (this->c2_optimize_switch_) {
         this->c2_optimize_switch_->publish_state(g_settings[15] & 0x02);
       }
+      if (this->c1_ufcs_switch_) {
+        this->c1_ufcs_switch_->publish_state(g_settings[21] & (0x1 << 2));
+      }
+      if (this->c2_ufcs_switch_) {
+        this->c2_ufcs_switch_->publish_state(g_settings[21] & (0x1 << 10));
+      }
+      if (this->c2_scp_switch_) {
+        this->c2_scp_switch_->publish_state(g_settings[21] & (0x1 << 17));
+      }
 #endif
     } else {
 #ifdef USE_SELECT
@@ -1524,68 +1568,56 @@ void CuktechBle::publish_settings_(bool force) {
       }
 #endif
 #ifdef USE_SWITCH
-      if (g_model == CUKTECH_C2C615U) {
-        if (this->c1_ufcs_switch_) {
-          this->c1_ufcs_switch_->publish_state(g_settings[21] & (0x1 << 2));
-        }
-        if (this->c2_ufcs_switch_) {
-          this->c2_ufcs_switch_->publish_state(g_settings[21] & (0x1 << 10));
-        }
-        if (this->c2_scp_switch_) {
-          this->c2_scp_switch_->publish_state(g_settings[21] & (0x1 << 17));
-        }
-      } else {
-        if (this->a_always_on_switch_) {
-          this->a_always_on_switch_->publish_state(g_settings[15]);
-        }
-        if (this->screen_saver_switch_) {
-          this->screen_saver_switch_->publish_state(g_settings[19]);
-        }
-        if (this->screen_dir_lock_switch_) {
-          this->screen_dir_lock_switch_->publish_state(g_settings[20]);
-        }
-        if (this->c1_port_switch_) {
-          this->c1_port_switch_->publish_state(g_settings[16] & (0x1 << 0));
-        }
-        if (this->c2_port_switch_) {
-          this->c2_port_switch_->publish_state(g_settings[16] & (0x1 << 1));
-        }
-        if (this->c3_port_switch_) {
-          this->c3_port_switch_->publish_state(g_settings[16] & (0x1 << 2));
-        }
-        if (this->a_port_switch_) {
-          this->a_port_switch_->publish_state(g_settings[16] & (0x1 << 3));
-        }
-        if (this->c1_pd_switch_) {
-          this->c1_pd_switch_->publish_state(g_settings[21] & (0x1 << 0));
-        }
-        if (this->c1_pps_switch_) {
-          this->c1_pps_switch_->publish_state(g_settings[21] & (0x1 << 1));
-        }
-        if (this->c1_ufcs_switch_) {
-          this->c1_ufcs_switch_->publish_state(g_settings[21] & (0x1 << 2));
-        }
-        if (this->c2_pd_switch_) {
-          this->c2_pd_switch_->publish_state(g_settings[21] & (0x1 << 8));
-        }
-        if (this->c2_pps_switch_) {
-          this->c2_pps_switch_->publish_state(g_settings[21] & (0x1 << 9));
-        }
-        if (this->c2_ufcs_switch_) {
-          this->c2_ufcs_switch_->publish_state(g_settings[21] & (0x1 << 10));
-        }
-        if (this->c3_ufcs_switch_) {
-          this->c3_ufcs_switch_->publish_state(g_settings[21] & (0x1 << 16));
-        }
-        if (this->c3_scp_switch_) {
-          this->c3_scp_switch_->publish_state(g_settings[21] & (0x1 << 17));
-        }
-        if (this->a_ufcs_switch_) {
-          this->a_ufcs_switch_->publish_state(g_settings[21] & (0x1 << 24));
-        }
-        if (this->a_scp_switch_) {
-          this->a_scp_switch_->publish_state(g_settings[21] & (0x1 << 25));
-        }
+      if (this->a_always_on_switch_) {
+        this->a_always_on_switch_->publish_state(g_settings[15]);
+      }
+      if (this->screen_saver_switch_) {
+        this->screen_saver_switch_->publish_state(g_settings[19]);
+      }
+      if (this->screen_dir_lock_switch_) {
+        this->screen_dir_lock_switch_->publish_state(g_settings[20]);
+      }
+      if (this->c1_port_switch_) {
+        this->c1_port_switch_->publish_state(g_settings[16] & (0x1 << 0));
+      }
+      if (this->c2_port_switch_) {
+        this->c2_port_switch_->publish_state(g_settings[16] & (0x1 << 1));
+      }
+      if (this->c3_port_switch_) {
+        this->c3_port_switch_->publish_state(g_settings[16] & (0x1 << 2));
+      }
+      if (this->a_port_switch_) {
+        this->a_port_switch_->publish_state(g_settings[16] & (0x1 << 3));
+      }
+      if (this->c1_pd_switch_) {
+        this->c1_pd_switch_->publish_state(g_settings[21] & (0x1 << 0));
+      }
+      if (this->c1_pps_switch_) {
+        this->c1_pps_switch_->publish_state(g_settings[21] & (0x1 << 1));
+      }
+      if (this->c1_ufcs_switch_) {
+        this->c1_ufcs_switch_->publish_state(g_settings[21] & (0x1 << 2));
+      }
+      if (this->c2_pd_switch_) {
+        this->c2_pd_switch_->publish_state(g_settings[21] & (0x1 << 8));
+      }
+      if (this->c2_pps_switch_) {
+        this->c2_pps_switch_->publish_state(g_settings[21] & (0x1 << 9));
+      }
+      if (this->c2_ufcs_switch_) {
+        this->c2_ufcs_switch_->publish_state(g_settings[21] & (0x1 << 10));
+      }
+      if (this->c3_ufcs_switch_) {
+        this->c3_ufcs_switch_->publish_state(g_settings[21] & (0x1 << 16));
+      }
+      if (this->c3_scp_switch_) {
+        this->c3_scp_switch_->publish_state(g_settings[21] & (0x1 << 17));
+      }
+      if (this->a_ufcs_switch_) {
+        this->a_ufcs_switch_->publish_state(g_settings[21] & (0x1 << 24));
+      }
+      if (this->a_scp_switch_) {
+        this->a_scp_switch_->publish_state(g_settings[21] & (0x1 << 25));
       }
 #endif
     }
@@ -1876,11 +1908,11 @@ void CuktechBle::factory_reset(void) {
 }
 
 void CuktechBle::set_screen_dir_lock(bool enable) {
-  handle_setting_set(20, enable? 1: 0);
+  handle_setting_set(SIID_CHARGER, 20, enable? 1: 0, 0x01);
 }
 
 void CuktechBle::set_screen_saver(bool enable) {
-  handle_setting_set(19, enable? 1: 0);
+  handle_setting_set(SIID_CHARGER, 19, enable? 1: 0, 0x01);
 }
 
 void CuktechBle::set_scene_mode(const char *state) {
@@ -1893,7 +1925,7 @@ void CuktechBle::set_scene_mode(const char *state) {
     value = 3;
   else if (!strcmp(state, "Balance Mode"))
     value = 4;
-  handle_setting_set(5, (uint16_t)value);
+  handle_setting_set(SIID_CHARGER, 5, (uint16_t)value, 0x01);
 }
 
 void CuktechBle::set_language(const char *state) {
@@ -1902,7 +1934,7 @@ void CuktechBle::set_language(const char *state) {
     value = 1;
   else if (!strcmp(state, "English"))
     value = 0;
-  handle_setting_set(13, (uint16_t)value);
+  handle_setting_set(SIID_CHARGER, 13, (uint16_t)value, 0x01);
 }
 
 void CuktechBle::set_c1_port(bool enable) {
@@ -1930,7 +1962,11 @@ void CuktechBle::set_c1_pps(bool enable) {
 }
 
 void CuktechBle::set_c1_ufcs(bool enable) {
-  handle_protocol_toggle("c1", "ufcs", enable);
+  if (g_model == CUKTECH_C2C615U) {
+    handle_setting_set(SIID_CHARGER_C1, 7, enable? 1: 0, 0x01);
+  } else {
+    handle_protocol_toggle("c1", "ufcs", enable);
+  }
 }
 
 void CuktechBle::set_c2_pd(bool enable) {
@@ -1942,7 +1978,20 @@ void CuktechBle::set_c2_pps(bool enable) {
 }
 
 void CuktechBle::set_c2_ufcs(bool enable) {
-  handle_protocol_toggle("c2", "ufcs", enable);
+  if (g_model == CUKTECH_C2C615U) {
+    handle_setting_set(SIID_CHARGER_C2, 7, enable? 1: 0, 0x01);
+  } else {
+    handle_protocol_toggle("c2", "ufcs", enable);
+  }
+}
+
+// c2c615u
+void CuktechBle::set_c2_scp(bool enable) {
+  if (g_model == CUKTECH_C2C615U) {
+    handle_setting_set(SIID_CHARGER_C2, 8, enable? 1: 0, 0x00);
+  } else {
+    handle_protocol_toggle("c2", "scp", enable);
+  }
 }
 
 void CuktechBle::set_c3_scp(bool enable) {
@@ -1962,43 +2011,43 @@ void CuktechBle::set_a_ufcs(bool enable) {
 }
 
 void CuktechBle::set_a_always_on(bool enable) {
-  handle_setting_set(15, enable? 1: 0);
+  handle_setting_set(SIID_CHARGER, 15, enable? 1: 0, 0x01);
 }
 
 // c2c615u
 void CuktechBle::set_c1_optimize(bool enable) {
-  handle_setting_set(15, enable? g_settings[15] | 0x01: g_settings[15] & ~0x01);
+  handle_setting_set(SIID_CHARGER_C1, 6, enable? 1: 0, 0x00);
 }
 
 // c2c615u
 void CuktechBle::set_c2_optimize(bool enable) {
-  handle_setting_set(15, enable? g_settings[15] | 0x02: g_settings[15] & ~0x02);
+  handle_setting_set(SIID_CHARGER_C2, 6, enable? 1: 0, 0x00);
 }
 
 // c2c615u
 void CuktechBle::set_screen_onoff(bool enable) {
-  handle_setting_set(1, enable? 1: 0);
+  handle_setting_set(SIID_CHARGER, 1, enable? 1: 0, 0x00);
 }
 
 void CuktechBle::set_c1_countdown(float value) {
-  handle_setting_set(9, (uint16_t)value);
+  handle_setting_set(SIID_CHARGER, 9, (uint16_t)value, 0x01);
 }
 
 void CuktechBle::set_c2_countdown(float value) {
-  handle_setting_set(10, (uint16_t)value);
+  handle_setting_set(SIID_CHARGER, 10, (uint16_t)value, 0x01);
 }
 
 void CuktechBle::set_c3_countdown(float value) {
-  handle_setting_set(11, (uint16_t)value);
+  handle_setting_set(SIID_CHARGER, 11, (uint16_t)value, 0x01);
 }
 
 void CuktechBle::set_a_countdown(float value) {
-  handle_setting_set(12, (uint16_t)value);
+  handle_setting_set(SIID_CHARGER, 12, (uint16_t)value, 0x01);
 }
 
 // c2c615u
 void CuktechBle::set_brightness(float value) {
-  handle_setting_set(2, (uint16_t)value);
+  handle_setting_set(SIID_CHARGER, 2, (uint16_t)value, 0x00);
 }
 
 void CuktechBle::set_screen_saver_timeout(const char *state) {
@@ -2013,7 +2062,7 @@ void CuktechBle::set_screen_saver_timeout(const char *state) {
     value = 1;
   else if (!strcmp(state, "5 Min"))
     value = 0;
-  handle_setting_set(6, (uint16_t)value + 1);
+  handle_setting_set(SIID_CHARGER, 6, (uint16_t)value + 1, 0x01);
 }
 
 // c2c615u
@@ -2029,7 +2078,7 @@ void CuktechBle::set_screen_rotation_interval(const char *state) {
     value = 2;
   else if (!strcmp(state, "Off"))
     value = 0;
-  handle_setting_set(3, (uint16_t)value);
+  handle_setting_set(SIID_CHARGER, 3, (uint16_t)value, 0x01);
 }
 
 void CuktechBle::get_info(uint8_t type, uint8_t value, uint8_t *resp) {

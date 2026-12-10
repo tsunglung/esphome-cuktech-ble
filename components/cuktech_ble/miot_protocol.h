@@ -30,6 +30,8 @@
 // --- SIID / PIID ---
 #define SIID_DEVICE_INFO     1
 #define SIID_CHARGER         2
+#define SIID_CHARGER_C1      3
+#define SIID_CHARGER_C2      4
 
 // --- TLV Type IDs ---
 #define TID_UINT8            1

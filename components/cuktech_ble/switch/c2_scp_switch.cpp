@@ -12,7 +12,7 @@ void C2SCPSwitch::dump_config() {
 
 }
 void C2SCPSwitch::write_state(bool state) {
-  this->parent_->set_c3_scp(state);
+  this->parent_->set_c2_scp(state);
   this->publish_state(state);
 }
 
