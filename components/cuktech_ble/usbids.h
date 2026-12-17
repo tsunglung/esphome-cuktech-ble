@@ -6,6 +6,8 @@
 #ifndef USB_IDS_H
 #define USB_IDS_H
 
+#include <stdint.h>
+
 typedef struct {
 	uint16_t VendorID;
 	uint16_t DeviceID;

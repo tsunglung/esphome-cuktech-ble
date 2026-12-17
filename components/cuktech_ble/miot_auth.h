@@ -5,7 +5,12 @@
 #include <stddef.h>
 #include <string.h>
 #include <mbedtls/md.h>
-#include <mbedtls/ccm.h>
+#include <esp_idf_version.h>
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+#include <psa/crypto.h>
+#else
+#include "mbedtls/ccm.h"
+#endif
 
 // ============================================================
 // MiOT BLE Authentication & Crypto
@@ -21,6 +26,31 @@ typedef struct {
 static inline bool hmac_sha256(const uint8_t* key, size_t key_len,
                                 const uint8_t* data, size_t data_len,
                                 uint8_t out_32bytes[32]) {
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+   psa_status_t status;
+    psa_key_id_t key_id = PSA_KEY_ID_NULL;
+    psa_key_attributes_t attributes = PSA_KEY_ATTRIBUTES_INIT;
+    size_t mac_length = 0;
+
+    psa_crypto_init();
+    psa_set_key_usage_flags(&attributes, PSA_KEY_USAGE_SIGN_MESSAGE);
+    psa_set_key_algorithm(&attributes, PSA_ALG_HMAC(PSA_ALG_SHA_256));
+    psa_set_key_type(&attributes, PSA_KEY_TYPE_HMAC);
+
+    status = psa_import_key(&attributes, key, key_len, &key_id);
+    if (status != PSA_SUCCESS) {
+        return false;
+    }
+    status = psa_mac_compute(key_id,
+                             PSA_ALG_HMAC(PSA_ALG_SHA_256),
+                             data, data_len,
+                             out_32bytes, 32,
+                             &mac_length);
+
+    psa_destroy_key(key_id);
+
+    return (status == PSA_SUCCESS) && (mac_length == 32);
+#else
     mbedtls_md_context_t ctx;
     mbedtls_md_init(&ctx);
     if (mbedtls_md_setup(&ctx, mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), 1) != 0) {
@@ -31,6 +61,7 @@ static inline bool hmac_sha256(const uint8_t* key, size_t key_len,
     if (ret == 0) ret = mbedtls_md_hmac_finish(&ctx, out_32bytes);
     mbedtls_md_free(&ctx);
     return ret == 0;
+#endif
 }
 
 static inline bool hkdf_derive(const uint8_t* salt, size_t salt_len,
@@ -64,6 +95,36 @@ static inline bool aes_ccm_encrypt(const uint8_t* key, size_t key_len,
                                     const uint8_t* plaintext, size_t pt_len,
                                     uint8_t* ciphertext_tag, size_t* out_len,
                                     size_t tag_len) {
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+    psa_status_t status;
+    psa_key_id_t key_id = PSA_KEY_ID_NULL;
+    psa_key_attributes_t attributes = PSA_KEY_ATTRIBUTES_INIT;
+
+    psa_algorithm_t alg = PSA_ALG_AEAD_WITH_SHORTENED_TAG(PSA_ALG_CCM, tag_len);
+
+    psa_crypto_init();
+    psa_set_key_usage_flags(&attributes, PSA_KEY_USAGE_ENCRYPT);
+    psa_set_key_algorithm(&attributes, alg);
+    psa_set_key_type(&attributes, PSA_KEY_TYPE_AES);
+    psa_set_key_bits(&attributes, key_len * 8);
+
+    status = psa_import_key(&attributes, key, key_len, &key_id);
+    psa_reset_key_attributes(&attributes);
+    if (status != PSA_SUCCESS) {
+        return false;
+    }
+
+    size_t output_size = pt_len + tag_len;
+    status = psa_aead_encrypt(key_id, alg,
+                              nonce, nonce_len,
+                              NULL, 0,
+                              plaintext, pt_len,
+                              ciphertext_tag, output_size, out_len);
+
+    psa_destroy_key(key_id);
+
+    return status == PSA_SUCCESS;
+#else
     mbedtls_ccm_context ctx;
     mbedtls_ccm_init(&ctx);
     if (mbedtls_ccm_setkey(&ctx, MBEDTLS_CIPHER_ID_AES, key, key_len * 8) != 0) {
@@ -75,6 +136,7 @@ static inline bool aes_ccm_encrypt(const uint8_t* key, size_t key_len,
                                            ciphertext_tag + pt_len, tag_len);
     mbedtls_ccm_free(&ctx);
     return ret == 0;
+#endif
 }
 
 static inline bool aes_ccm_decrypt(const uint8_t* key, size_t key_len,
@@ -83,6 +145,41 @@ static inline bool aes_ccm_decrypt(const uint8_t* key, size_t key_len,
                                     uint8_t* plaintext, size_t* pt_len,
                                     size_t tag_len) {
     if (data_len < tag_len) return false;
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+    psa_status_t status;
+    psa_key_id_t key_id = PSA_KEY_ID_NULL;
+    psa_key_attributes_t attributes = PSA_KEY_ATTRIBUTES_INIT;
+
+    psa_algorithm_t alg = PSA_ALG_AEAD_WITH_SHORTENED_TAG(PSA_ALG_CCM, tag_len);
+
+    psa_set_key_usage_flags(&attributes, PSA_KEY_USAGE_DECRYPT);
+    psa_set_key_algorithm(&attributes, alg);
+    psa_set_key_type(&attributes, PSA_KEY_TYPE_AES);
+
+    status = psa_import_key(&attributes, key, key_len, &key_id);
+    if (status != PSA_SUCCESS) {
+        return false;
+    }
+
+    size_t expected_pt_len = data_len - tag_len;
+    size_t output_len = 0;
+
+    status = psa_aead_decrypt(key_id, alg,
+                              nonce, nonce_len,
+                              NULL, 0,
+                              data, data_len,
+                              plaintext, expected_pt_len,
+                              &output_len);
+
+    psa_destroy_key(key_id);
+
+    if (status != PSA_SUCCESS) {
+        return false;
+    }
+
+    *pt_len = output_len;
+    return true;
+#else
     mbedtls_ccm_context ctx;
     mbedtls_ccm_init(&ctx);
     if (mbedtls_ccm_setkey(&ctx, MBEDTLS_CIPHER_ID_AES, key, key_len * 8) != 0) {
@@ -94,6 +191,7 @@ static inline bool aes_ccm_decrypt(const uint8_t* key, size_t key_len,
                                         data + *pt_len, tag_len);
     mbedtls_ccm_free(&ctx);
     return ret == 0;
+#endif
 }
 
 static inline bool secure_memcmp(const uint8_t* a, const uint8_t* b, size_t len) {
@@ -131,6 +229,8 @@ static inline bool encrypt_command(const SessionKeys* keys, uint32_t* send_it,
     nonce[11] = (*send_it >> 24) & 0xFF;
     uint8_t ct[512];
     size_t ct_len;
+
+    if (pt_len > 508) return false;
     if (!aes_ccm_encrypt(keys->app_key, 16, nonce, 12, plaintext, pt_len, ct, &ct_len, 4)) return false;
     uint32_t this_it = (*send_it)++;
     out[0] = this_it & 0xFF;
